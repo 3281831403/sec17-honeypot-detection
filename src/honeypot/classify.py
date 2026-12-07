@@ -31,6 +31,19 @@ def _fail():
     raise ValueError(ERROR)
 
 
+def _ipv4(value):
+    if not isinstance(value, str) or IPV4.match(value) is None:
+        _fail()
+    parts = value.split(".")
+    for part in parts:
+        # No leading zeros and every octet sits in the 0-255 range.
+        if len(part) > 1 and part[0] == "0":
+            _fail()
+        if not 0 <= int(part) <= 255:
+            _fail()
+    return value
+
+
 def _rejected(stage, reason):
     return {
         "state": "rejected",
@@ -72,7 +85,9 @@ def _policy(policy):
         _fail()
     if not isinstance(window, int) or isinstance(window, bool) or not 60 <= window <= MAX_WINDOW:
         _fail()
-    if not isinstance(hard, list) or not all(item in weights for item in hard):
+    if not isinstance(hard, list) or not all(
+        isinstance(item, str) and item in weights for item in hard
+    ):
         _fail()
     return {
         "weights": dict(weights),
@@ -93,14 +108,15 @@ def parse_session(bundle):
     src = session["src"]
     now = session["now"]
     events = session["events"]
-    if not isinstance(src, str) or not IPV4.match(src):
+    if not isinstance(src, str):
         _fail()
+    _ipv4(src)
     if not isinstance(now, int) or isinstance(now, bool) or now < 0:
         _fail()
     if not isinstance(events, list) or not 1 <= len(events) <= MAX_EVENTS:
         _fail()
     parsed = []
-    previous = -1
+    previous = 0
     for spec in events:
         if not isinstance(spec, dict) or set(spec) != set(EVENT_KEYS):
             _fail()
@@ -110,11 +126,14 @@ def parse_session(bundle):
             _fail()
         if not isinstance(signal, str) or not SIGNAL.match(signal):
             _fail()
+        # Unknown signals must never be silently ignored.
         if signal not in policy["weights"]:
-            continue
+            _fail()
+        # Timestamps are non-decreasing; any out-of-order batch is rejected.
         if ts < previous:
-            parsed.sort(key=lambda item: item["ts"])
-        if ts > now + 60:
+            _fail()
+        # Events cannot be newer than the current moment.
+        if ts > now:
             _fail()
         previous = ts
         parsed.append({"ts": ts, "signal": signal})
@@ -131,14 +150,16 @@ def parse_session(bundle):
 
 
 def score_events(parsed):
-    """Assign the base weight of every signal, counting each second once."""
+    """Assign the base weight of every signal, deduping per (second, signal)."""
     if parsed.get("stage") != "parse":
         return parsed
     policy = parsed["policy"]
     seen = set()
     scored = []
     for event in parsed["events"]:
-        key = event["ts"]
+        # Same second + same signal counts once; distinct signals in the
+        # same second each score independently.
+        key = (event["ts"], event["signal"])
         if key in seen:
             continue
         seen.add(key)
@@ -174,12 +195,14 @@ def apply_decay(scored):
     excluded = 0
     for event in scored["scored"]:
         age = scored["now"] - event["ts"]
-        if age >= window:
+        # Age equal to the window still counts; only strictly older drops.
+        if age > window:
             excluded += 1
             continue
         weight = event["weight"]
-        if age >= half:
-            weight = (weight + 1) // 2
+        # Only ages strictly past half the window decay; floor the halving.
+        if age > half:
+            weight = weight // 2
         kept.append(
             {
                 "ts": event["ts"],
@@ -209,9 +232,12 @@ def decide(decayed):
     if decayed.get("stage") != "decay":
         return decayed
     policy = decayed["policy"]
-    if decayed["hard"] and policy["window"] == 0:
+    # A hard signal only fires for events still inside the window; the
+    # decayed entries contain exactly those, so hard takes precedence.
+    if decayed["hard"]:
         verdict, reason = "bot", "hard_signal"
-    elif decayed["score"] > policy["threshold"]:
+    elif decayed["score"] >= policy["threshold"]:
+        # Reaching the threshold is already a bot; only strictly below is human.
         verdict, reason = "bot", "threshold"
     else:
         verdict, reason = "human", "below_threshold"
@@ -232,17 +258,26 @@ def decide(decayed):
     }
 
 
-def _signals(entries):
-    totals = {}
+def _signal_summary(entries):
+    """Aggregate effective weights and hit counts per signal name, sorted."""
+    weights = {}
+    hits = {}
     for item in entries:
-        totals[item["signal"]] = totals.get(item["signal"], 0) + item["weight"]
-    return [[name, totals[name]] for name in totals]
+        name = item["signal"]
+        weights[name] = weights.get(name, 0) + item["weight"]
+        hits[name] = hits.get(name, 0) + 1
+    names = sorted(weights)
+    return (
+        [[name, weights[name]] for name in names],
+        [[name, hits[name]] for name in names],
+    )
 
 
 def report(decided):
     """Emit the classification audit record."""
     if decided.get("stage") != "decide":
         return decided
+    signals, signal_hits = _signal_summary(decided["entries"])
     state = dict(decided)
     state["state"] = "valid"
     state["stage"] = "report"
@@ -256,7 +291,8 @@ def report(decided):
             "threshold": decided["threshold"],
             "hard": decided["hard"],
             "excluded": decided["excluded"],
-            "signals": _signals(decided["entries"]),
+            "signals": signals,
+            "signal_hits": signal_hits,
             "hits": len(decided["entries"]),
         }
     ]
